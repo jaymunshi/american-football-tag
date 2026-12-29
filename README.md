@@ -1,12 +1,25 @@
-# american-football-tag
+# Ground Control Labs
 
-Rings under the players in American football video, colored by team. It runs on one laptop CPU thread, no GPU needed.
+Experiments from [Ground Control](https://github.com/jaymunshi/ground-control). They run on their own and aren't part of the plugin.
+
+**First up, video tagging for American football:** rings under the players, colored by team. It runs on one laptop CPU thread, with no GPU and no LLM.
 
 ![Rings under the players at a kickoff, white for one team and orange for the other](sample/demo.gif)
 
-This is an experiment, not a finished product.
+These are experiments, not finished products. This repo was called `american-football-tag` before, and old links still work.
 
-## Try it
+## Video tagging
+
+| | What it does | Status |
+|---|---|---|
+| American football | Rings under the players, colored by team | **In this repo** |
+| Soccer | Follows the ball | Prototype, not in this repo yet |
+| Film | Names the characters, learned from captioned stills | Prototype, not in this repo yet |
+| Shop floor | Points staff to a hand movement worth checking | Research only: no better than chance on real thefts |
+
+Everything below is about the football tagger.
+
+## Try the football tagger
 
 Tested on Windows 11 with Python 3.12.
 
