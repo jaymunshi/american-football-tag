@@ -1,0 +1,287 @@
+"""Find the players, follow them while the camera moves, and split them into two teams by shirt color.
+
+Everything works on 1920x1080 pictures; other sizes are resized when read.
+"""
+import threading
+import time
+
+import cv2
+import numpy as np
+import torch
+from ultralytics import YOLO
+from ultralytics.utils import torch_utils
+
+# One thread keeps a laptop cool. Ultralytics picks its own number unless told otherwise.
+torch_utils.cpu_threads = lambda *args, **kwargs: 1
+torch.set_num_threads(1)
+cv2.setNumThreads(1)
+
+MODEL = "yolo26n-pose.pt"  # Ultralytics downloads it on first use
+WIDTH, HEIGHT = 1920, 1080
+DETECT_SIZE = 1280         # smaller is faster but misses far players
+FORGET_AFTER = 14          # looks without a match before a path is dropped
+MAX_JUMP = 0.55            # how far a player may be from where we expect them, in player heights
+WRONG_TEAM = 0.25          # extra distance when the shirt doesn't match the path
+SHORTEST, TALLEST = 35, 620  # player height in the picture
+RING_COLORS = [(255, 255, 255), (40, 170, 255)]  # light team, dark team (BGR)
+
+
+def open_video(path):
+    video = cv2.VideoCapture(path)
+    if not video.isOpened():
+        raise SystemExit(f"Can't open {path}")
+    return video
+
+
+def read(video):
+    ok, picture = video.read()
+    if ok and picture.shape[:2] != (HEIGHT, WIDTH):
+        shrink = picture.shape[1] > WIDTH
+        picture = cv2.resize(picture, (WIDTH, HEIGHT), interpolation=cv2.INTER_AREA if shrink else cv2.INTER_CUBIC)
+    return ok, picture
+
+
+def camera_movement(before, after):
+    """How the camera moved between two 640x360 gray pictures, as a 3x3 matrix."""
+    points = []
+    for y in range(0, 360, 120):  # corners from every part of the picture, not only the busiest
+        for x in range(0, 640, 160):
+            found = cv2.goodFeaturesToTrack(before[y:y + 120, x:x + 160], 12, 0.02, 8)
+            if found is not None:
+                points.append(found + np.float32([x, y]))
+    still = np.eye(3)
+    if sum(map(len, points)) < 8:
+        return still
+    points = np.concatenate(points)
+    moved, ok, _ = cv2.calcOpticalFlowPyrLK(before, after, points, None, winSize=(15, 15), maxLevel=3)
+    ok = ok.ravel() == 1
+    points, moved = points[ok], moved[ok]
+    if len(points) < 8:
+        return still
+    # Logos and scoreboards never move: ignore them when the rest of the picture does.
+    moving = np.hypot(*(moved - points).reshape(-1, 2).T) > 0.6
+    if moving.sum() >= 8 and moving.mean() > 0.3:
+        points, moved = points[moving], moved[moving]
+    matrix = cv2.estimateAffinePartial2D(points, moved, ransacReprojThreshold=2)[0]
+    return still if matrix is None else np.vstack([matrix, [0, 0, 1]])
+
+
+def lab(pixels):
+    return cv2.cvtColor(np.ascontiguousarray(pixels), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(float)
+
+
+def field_color(picture):
+    """The usual color in the middle of the picture, so no fixed green is assumed."""
+    return np.median(lab(picture[250:950:10, 100:1820:10]), 0)
+
+
+def is_field(colors, field):
+    difference = colors - field
+    return (abs(difference[:, 0]) < 38) & (np.hypot(difference[:, 1], difference[:, 2]) < 11)
+
+
+def shirt_color(picture, box, field):
+    """Shirt color without field pixels, or None when the person isn't standing on the field."""
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    rows, columns = picture.shape[:2]
+    shirt = picture[int(max(0, y0 + .18 * h)):int(max(1, y0 + .5 * h)),
+                    int(max(0, x0 + .2 * w)):int(max(1, x1 - .2 * w))]
+    # A wide strip around the feet: a line or logo right under them is still the field.
+    ground = picture[int(np.clip(y1 - .25 * h, 0, rows - 2)):int(np.clip(y1 + .25 * h, 1, rows)):3,
+                     int(max(0, x0 - 4 * w)):int(min(columns, x1 + 4 * w)):3]
+    if shirt.size < 30 or ground.size < 30 or is_field(lab(ground), field).mean() < .2:
+        return None
+    colors = lab(shirt)
+    player = ~is_field(colors, field)
+    return np.median(colors[player] if player.sum() > 20 else colors, 0)
+
+
+def without_doubles(boxes, scores):
+    """Overlapping parts of the picture find the same player twice: keep the surest box."""
+    keep = []
+    for i in np.argsort(-scores):
+        x0, y0, x1, y1 = boxes[i]
+        area = (x1 - x0) * (y1 - y0)
+        for j in keep:
+            a0, b0, a1, b1 = boxes[j]
+            shared = max(0, min(x1, a1) - max(x0, a0)) * max(0, min(y1, b1) - max(y0, b0))
+            if shared > .55 * min(area, (a1 - a0) * (b1 - b0)):
+                break
+        else:
+            keep.append(i)
+    return boxes[keep]
+
+
+def two_shirts(colors, tries=5):
+    """The two shirt colors, light one first."""
+    cv2.setRNGSeed(1)
+    _, _, centers = cv2.kmeans(np.float32(colors), 2, None, (3, 50, .2), tries, cv2.KMEANS_PP_CENTERS)
+    return centers[np.argsort(-centers[:, 0])]
+
+
+def move(matrix, x, y):
+    return (matrix @ [x, y, 1])[:2]
+
+
+class Path:
+    """One player over time. Places are in the first picture's coordinates, so the camera is taken out."""
+
+    def __init__(self, look):
+        self.places = {}            # picture number -> x, y, height
+        self.shirts = {}            # picture number -> shirt color
+        self.speed = np.zeros(2)    # per picture
+        self.vote = 0               # above 0 = dark team
+        self.last_look = look
+
+    def add(self, number, place, shirt, look):
+        if self.places:
+            last = max(self.places)
+            self.speed = .5 * self.speed + .5 * (place[:2] - self.places[last][:2]) / (number - last)
+        self.places[number] = place
+        self.shirts[number] = shirt
+        self.last_look = look
+
+
+class Tagger:
+    """Call camera() on every picture, look() on as many as there is time for, and rings() to draw."""
+
+    def __init__(self, max_missed=3, small=False):
+        self.model = YOLO(MODEL)
+        self.small = small            # look at the picture in 6 parts, for players far from the camera
+        self.max_missed = max_missed  # looks a player may be hidden before a new path starts
+        self.paths = []
+        self.to_first = {}            # picture number -> matrix to the first picture
+        self.looked = []              # picture numbers the detector has seen
+        self.shirts = None
+        self.previous = None
+        self.look_ms, self.camera_ms = [], []
+        self.lock = threading.Lock()
+
+    def _people(self, picture):
+        found = self.model.predict(picture, imgsz=DETECT_SIZE, conf=.25, device="cpu", verbose=False)[0].boxes
+        return found.xyxy.numpy(), found.conf.numpy()
+
+    def detect(self, picture):
+        if not self.small:
+            return self._people(picture)[0]
+        boxes, scores = [], []
+        for x in (0, 580, 1160):
+            for y in (0, 460):
+                part = picture[y:y + 620, x:x + 760]
+                b, c = self._people(part)
+                # A box touching an inner edge is a player cut in half; the next part has the whole player.
+                cut = ((b[:, 0] < 3) & (x > 0)) | ((b[:, 2] > 757) & (x < 1160)) | ((b[:, 1] < 3) & (y > 0)) | ((b[:, 3] > 617) & (y < 460))
+                boxes.append(b[~cut] + np.array([x, y, x, y]))
+                scores.append(c[~cut])
+        return without_doubles(np.concatenate(boxes), np.concatenate(scores))
+
+    def camera(self, number, picture):
+        start = time.perf_counter()
+        gray = cv2.cvtColor(cv2.resize(picture, (640, 360), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        if self.previous is None:
+            self.to_first[number] = np.eye(3)
+        else:
+            before, before_gray = self.previous
+            full = np.diag([WIDTH / 640, HEIGHT / 360, 1])
+            moved = full @ camera_movement(before_gray, gray) @ np.linalg.inv(full)
+            self.to_first[number] = self.to_first[before] @ np.linalg.inv(moved)
+        self.previous = number, gray
+        self.camera_ms.append(1000 * (time.perf_counter() - start))
+
+    def look(self, number, picture):
+        """Find the players in this picture and add them to their paths."""
+        start = time.perf_counter()
+        field = field_color(picture)
+        people = []
+        for box in self.detect(picture):
+            shirt = shirt_color(picture, box, field)
+            if shirt is not None and SHORTEST < box[3] - box[1] < TALLEST:
+                people.append(((box[0] + box[2]) / 2, box[3], box[3] - box[1], shirt))
+        if self.shirts is None and len(people) >= 8:
+            self.shirts = two_shirts([p[3] for p in people])
+        with self.lock:
+            self._link(number, people)
+        self.look_ms.append(1000 * (time.perf_counter() - start))
+
+    def _team(self, shirt):
+        return None if self.shirts is None else int(np.argmin(np.linalg.norm(self.shirts - shirt, axis=1)))
+
+    def _link(self, number, people):
+        to_first = self.to_first[number]
+        from_first = np.linalg.inv(to_first)
+        look = len(self.looked)
+        active = [p for p in self.paths if look - p.last_look <= self.max_missed]
+        pairs = []
+        for i, path in enumerate(active):
+            last = max(path.places)
+            expected = move(from_first, *(path.places[last][:2] + path.speed * (number - last)))
+            for j, (x, y, height, shirt) in enumerate(people):
+                distance = np.linalg.norm(expected - (x, y)) / height
+                if distance < MAX_JUMP:
+                    other_team = abs(path.vote) > 1 and (path.vote > 0) != (self._team(shirt) == 1)
+                    pairs.append((distance + WRONG_TEAM * other_team, i, j))
+        used_paths, used_people = set(), set()
+        for _, i, j in sorted(pairs):  # closest first
+            if i not in used_paths and j not in used_people:
+                used_paths.add(i)
+                used_people.add(j)
+                self._add(active[i], number, people[j], to_first, look)
+        for j, person in enumerate(people):
+            if j not in used_people:
+                self.paths.append(Path(look))
+                self._add(self.paths[-1], number, person, to_first, look)
+        self.looked.append(number)
+        self.paths = [p for p in self.paths if look - p.last_look <= FORGET_AFTER]
+
+    def _add(self, path, number, person, to_first, look):
+        x, y, height, shirt = person
+        path.add(number, np.array([*move(to_first, x, y), height]), shirt, look)
+        team = self._team(shirt)
+        if team is not None:
+            path.vote = int(np.clip(path.vote + (1 if team else -1), -6, 6))
+
+    def rings(self, number):
+        """What is known right now about a picture: a list of (team, x, y, height)."""
+        found = []
+        with self.lock:
+            if not self.looked:
+                return found
+            later_known = self.looked[-1] > number
+            from_first = np.linalg.inv(self.to_first[number])
+            for path in self.paths:
+                if len(path.places) < 2 and later_known and len(self.looked) > 3:
+                    continue  # seen only once: not trusted yet
+                before = max((k for k in path.places if k <= number), default=None)
+                after = min((k for k in path.places if k > number), default=None)
+                if before is not None and after is not None:
+                    part = (number - before) / (after - before)
+                    place = (1 - part) * path.places[before] + part * path.places[after]
+                elif before is not None:
+                    if number - before > (6 if later_known else 14):
+                        continue
+                    if len(path.places) < 2 and not later_known and len(self.looked) >= 3:
+                        continue
+                    place = path.places[before].copy()
+                    place[:2] += path.speed * (number - before)
+                elif after - number <= 3:
+                    place = path.places[after]
+                else:
+                    continue
+                x, y = move(from_first, *place[:2])
+                found.append((int(path.vote > 0), float(x), float(y), float(place[2])))
+        return found
+
+
+def draw(picture, rings, note=""):
+    picture = picture.copy()
+    for team, x, y, height in rings:
+        if not (-20 < x < WIDTH + 20 and 30 < y < HEIGHT):
+            continue
+        size = int(np.clip(height * .22, 14, 75)), int(np.clip(height * .075, 5, 24))
+        for color, thickness in (((0, 0, 0), 8), (RING_COLORS[team], 4)):
+            cv2.ellipse(picture, (int(x), int(y - 3)), size, 0, 0, 360, color, thickness, cv2.LINE_AA)
+    if note:
+        for color, thickness in (((0, 0, 0), 5), ((90, 255, 60), 2)):
+            cv2.putText(picture, note, (20, HEIGHT - 20), 0, .8, color, thickness, cv2.LINE_AA)
+    return picture

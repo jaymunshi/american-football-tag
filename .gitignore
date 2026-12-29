@@ -1,0 +1,10 @@
+*
+!.gitignore
+!*.py
+!README.md
+!LICENSE
+!requirements.txt
+!sample/
+!sample/kickoff.mp4
+!sample/demo.gif
+!.gitattributes
