@@ -11,7 +11,7 @@ import numpy as np
 
 from tagger import HEIGHT, WIDTH, Tagger, draw, open_video, read
 
-WINDOW = "football-tag"
+WINDOW = "american-football-tag"
 
 
 def open_window(monitor):

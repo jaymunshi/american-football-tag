@@ -1,4 +1,4 @@
-# football-tag
+# american-football-tag
 
 Rings under the players in American football video, colored by team. It runs on one laptop CPU thread, no GPU needed.
 
