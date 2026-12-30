@@ -261,7 +261,7 @@ def paint(picture, h, wanted, people, body=None):
     """Lines go on grass and field paint only, so players stay in front even when the tracker missed them."""
     colors = cv2.cvtColor(picture, cv2.COLOR_BGR2LAB)
     grass = is_field(colors.reshape(-1, 3).astype(np.float32), field_color(picture)).reshape(HEIGHT, WIDTH)
-    paint_white = (colors[..., 0] > 150) & (abs(colors[..., 1].astype(int) - 128) < 16) & (abs(colors[..., 2].astype(int) - 128) < 28)
+    paint_white = (colors[..., 0] > 120) & (abs(colors[..., 1].astype(int) - 128) < 16) & (abs(colors[..., 2].astype(int) - 128) < 28)
     key = cv2.morphologyEx((grass | paint_white).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(np.float32)
     key = cv2.GaussianBlur(key, (3, 3), 0) * (1 - in_front(picture, people))
     if body is not None:

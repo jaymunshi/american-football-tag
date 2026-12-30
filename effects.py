@@ -3,6 +3,8 @@
 The plan file is typed by a person who watched the play (picture numbers, 1920x1080 places):
 {"fps": 30, "receiver": {"120": [894, 497], ...}, "height": 70, "throw": [141, 555, 480], "catch": [182, 1200, 474],
  "touchdown": 200, "bar": {"home": "UCF", "away": "FAU", "before": [35, 23], "after": [41, 23], "info": "3RD QTR"}}
+Optional "camera": {"0": [960, 500, 1100], ...} zooms in like a TV camera: middle x, middle y and width of the part to show.
+Optional "in front": [{"0": [1043, 631, 1102, 686], ...}, ...] things that stand before the field, such as a camera box: left, top, right, bottom.
 The ball's path between throw and catch is worked out from its flight time, not measured.
 """
 import json
@@ -35,6 +37,32 @@ class Play:
         self.throw, self.catch = ([now(plan[name][0]), *plan[name][1:]] for name in ("throw", "catch"))
         self.touchdown = now(plan["touchdown"])
         self.first, self.last = min(self.marks), max(self.marks)
+        self.camera = {now(k): np.array(v, float) for k, v in plan.get("camera", {}).items()}
+
+        self.things = [{now(k): np.array(v, float) for k, v in thing.items()} for thing in plan.get("in front", [])]
+
+    def in_front(self, body, k):
+        """The people, plus the marked things that nothing may be painted over."""
+        body = body.copy()
+        for thing in self.things:
+            marks = sorted(thing)
+            left, top, right, bottom = (int(round(np.interp(k, marks, [thing[m][c] for m in marks]))) for c in range(4))
+            body[max(0, top):max(0, bottom), max(0, left):max(0, right)] = 1
+        return body
+
+    def framed(self, picture, k):
+        """The part of the picture the camera plan asks for, at full size. Moves start and stop softly."""
+        if not self.camera:
+            return picture
+        marks = sorted(self.camera)
+        before, after = max([m for m in marks if m <= k], default=marks[0]), min([m for m in marks if m >= k], default=marks[-1])
+        part = ease((k - before) / (after - before)) if after > before else 0.
+        x, y, wide = self.camera[before] * (1 - part) + self.camera[after] * part
+        wide = min(wide, WIDTH)
+        tall = wide * HEIGHT / WIDTH
+        left, top = np.clip(x - wide / 2, 0, WIDTH - wide), np.clip(y - tall / 2, 0, HEIGHT - tall)
+        zoom = WIDTH / wide
+        return cv2.warpAffine(picture, np.float32([[zoom, 0, -left * zoom], [0, zoom, -top * zoom]]), (WIDTH, HEIGHT), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
     def carry(self, maps, j, k, point):
         """Where a place in picture j is in picture k, now that the camera has moved."""
@@ -149,4 +177,4 @@ def add(done, picture, play, maps, k, body, hold=None):
                 cv2.line(tail, tuple(spots(behind[i - 1]).tolist()), tuple(spots(behind[i]).tolist()), 15 * i, 1 + i // 3, cv2.LINE_AA, 4)
             cv2.circle(tail, tuple(spots(behind[-1]).tolist()), 6 * 16, 255, -1, cv2.LINE_AA, 4)
             out = glow(out, tail, GOLD)
-    return np.clip(bar(out, play, k), 0, 255).astype(np.uint8)
+    return np.clip(bar(play.framed(out, k), play, k), 0, 255).astype(np.uint8)

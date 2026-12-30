@@ -95,6 +95,8 @@ def save(video_path, out, tracks, maps, wanted, hide, outlines, stills, play=Non
         if not ok:
             break
         body = outlines(picture)
+        if play:
+            body = play.in_front(body, k)
         if k == 0:
             hold = int(madden.FREEZE_SECONDS * fps)
             for f in range(hold):

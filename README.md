@@ -1,5 +1,9 @@
 # Ground Control Labs
 
+![A college touchdown with TV-style graphics: routes, scrimmage and goal lines, a glow on the receiver, the pass arc and a score bar](sample/graphics.gif)
+
+*A fan video from the stands with [broadcast-style graphics](#broadcast-style-graphics-prototype) added. AI tracks the players on a GPU; a person marks the field and the pass, repairs some rings and types in the score. [Full quality](https://langfin.ai/#videotagging).*
+
 Experiments from [Ground Control](https://github.com/jaymunshi/ground-control). They run on their own and aren't part of the plugin.
 
 **First up, video tagging for American football:** rings under the players, colored by team. It runs on one laptop CPU thread, with no GPU and no LLM.
@@ -42,9 +46,9 @@ Use one play at a time, with no cuts, and with one light and one dark team. Only
 
 ## Broadcast-style graphics (prototype)
 
-For recorded plays: rings that lie on the grass, an arrow for where each player runs next, scrimmage and first-down lines, a score bar, a spotlight on the receiver, and a pass arc. [Watch a finished play](https://langfin.ai/#videotagging).
+For recorded plays: rings that lie on the grass, an arrow for where each player runs next, scrimmage and first-down lines, a score bar, a spotlight on the receiver, and a pass arc. [Watch two finished plays](https://langfin.ai/#videotagging).
 
-**It is not one click.** That play needed the field lines marked on one picture, the throw and catch typed in, and wrong rings removed by hand.
+**It is not one click.** Each play needed the field lines marked on one picture, the throw and catch typed in, and wrong rings removed by hand.
 
     python graphics.py play.mp4 rings.mp4 --points play.json --tracks play.pkl
     python fixup.py play.mp4 --tracks play.pkl
@@ -68,6 +72,7 @@ Good to know:
 - Referees are left out when their stripes are easy to see. In bright sun or far away they can still get a ring.
 - The arrows are the real tracked paths, so they only work on a recorded play. The pass arc is worked out from the flight time, not measured.
 - If the teams come out mixed, try `--shirts color` in `graphics.py`. It helped on two plays and hurt on two.
+- The plan file can also zoom in on the play like a TV camera and keep the lines behind things such as a camera box. Zooming makes the picture softer, because it enlarges part of the video.
 - `effects.py` uses a font that comes with Windows.
 - Only open track files (`.pkl`) that you made yourself. Python can run code hidden in them.
 
@@ -105,5 +110,7 @@ Built with Claude.
 ## License
 
 The code is AGPL-3.0, because it uses [Ultralytics](https://github.com/ultralytics/ultralytics), which is AGPL-3.0.
+
+The animation at the top is made from [Southern Methodist University vs. Louisville 2025 touchdown pass](https://commons.wikimedia.org/wiki/File:Southern_Methodist_University_vs._Louisville_2025_touchdown_pass.webm) by OutlawRun, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). We cut and zoomed it and added graphics; `sample/graphics.gif` is shared under the same license. Neither school endorses it.
 
 The sample is cut from [All Hands Update: Army vs Navy](https://commons.wikimedia.org/wiki/File:All_Hands_Update-_Army_vs_Navy.webm) (2016) by Daniel Zaborowski, US Navy, public domain. The appearance of U.S. Department of Defense (DoD) visual information does not imply or constitute DoD endorsement.
