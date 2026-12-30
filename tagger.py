@@ -23,6 +23,7 @@ DETECT_SIZE = 1280         # smaller is faster but misses far players
 FORGET_AFTER = 14          # looks without a match before a path is dropped
 MAX_JUMP = 0.55            # how far a player may be from where we expect them, in player heights
 WRONG_TEAM = 0.25          # extra distance when the shirt doesn't match the path
+LARGE = 260                  # taller than this may not fit in one part of the picture
 SHORTEST, TALLEST = 35, 620  # player height in the picture
 RING_COLORS = [(255, 255, 255), (40, 170, 255)]  # light team, dark team (BGR)
 
@@ -134,6 +135,22 @@ def is_field(colors, field):
     return ((abs(difference[..., 0]) < 38) & (np.hypot(difference[..., 1], difference[..., 2]) < 11)).any(1)
 
 
+def stripes(picture, box):
+    """How striped the chest is, as on a referee: upright against flat pattern, and how often light and dark alternate."""
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    chest = picture[int(max(0, y0 + .2 * h)):int(max(0, y0 + .42 * h)), int(max(0, x0 + .22 * w)):int(max(0, x1 - .22 * w))]
+    if min(chest.shape[:2]) < 6:
+        return np.zeros(2)
+    chest = cv2.resize(chest, (24, 24), interpolation=cv2.INTER_AREA if min(chest.shape[:2]) > 24 else cv2.INTER_LINEAR)
+    light = cv2.cvtColor(chest, cv2.COLOR_BGR2LAB)[..., 0].astype(np.float32)
+    upright, flat = cv2.blur(light, (1, 5)), cv2.blur(light, (5, 1))
+    upright, flat = [(p - cv2.GaussianBlur(p, (0, 0), 3.5))[3:21, 3:21] for p in (upright, flat)]
+    clear = .35 * upright.std()
+    changes = np.mean([(np.diff(np.sign(row[abs(row) >= clear])) != 0).sum() for row in upright])
+    return np.array([np.log((upright.std() + 1) / (flat.std() + 1)), changes])
+
+
 def shirt_color(picture, box, field, check=True):
     """Shirt color without field pixels, or None when the person isn't standing on the field."""
     x0, y0, x1, y1 = box
@@ -155,7 +172,8 @@ def shirt_color(picture, box, field, check=True):
     colors, pixels = colors[player], shirt.reshape(-1, 3)[player.ravel()]
     light = np.log((np.median(pixels, 0) / 255) ** 2.2 + .003)
     # First the shirt color; then two measures that change little between sun and shade: blue against red, and how blue.
-    return np.r_[np.median(colors, 0), light[0] - light[2], np.percentile(colors[:, 2], 35)]
+    # The last two are the stripes.
+    return np.r_[np.median(colors, 0), light[0] - light[2], np.percentile(colors[:, 2], 35), stripes(picture, box)]
 
 
 def without_doubles(boxes, scores):
@@ -172,6 +190,15 @@ def without_doubles(boxes, scores):
         else:
             keep.append(i)
     return boxes[keep]
+
+
+def part_of_someone(box, large):
+    """True for a box that is only a piece of a large player: mostly inside, and not a whole small player far behind."""
+    if not len(large):
+        return False
+    shared = np.clip(np.minimum(box[2:], large[:, 2:]) - np.maximum(box[:2], large[:, :2]), 0, None).prod(1)
+    inside = shared / max((box[2] - box[0]) * (box[3] - box[1]), 1)
+    return bool(((inside > .7) & (box[3] - box[1] > .35 * (large[:, 3] - large[:, 1]))).any())
 
 
 def two_shirts(colors, tries=5):
@@ -193,7 +220,15 @@ def pick_detector(model=None, device=None):
     return {"model": model, "device": device}
 
 
-SHIRT_SPREAD = np.array([44, 9, 13, .85, 13])  # usual spread of each shirt measure
+SHIRT_SPREAD = np.array([44, 9, 13, .85, 13])  # usual spread of each shirt color measure
+STRIPE_SPREAD = .35
+
+
+def unlike(shirt, usual):
+    """How different two shirts are, as extra distance: by color, and by stripes for a referee next to a white shirt."""
+    color = np.sqrt(np.mean(((shirt - usual)[:5] / SHIRT_SPREAD) ** 2))
+    stripe = abs(np.clip(shirt[5] - usual[5], -1, 1)) / STRIPE_SPREAD
+    return .3 * min(2, color) + .3 * min(2, stripe)
 
 
 class Path:
@@ -251,7 +286,14 @@ class Tagger:
                 cut = ((b[:, 0] < 3) & (x > 0)) | ((b[:, 2] > 757) & (x < 1160)) | ((b[:, 1] < 3) & (y > 0)) | ((b[:, 3] > 617) & (y < 460))
                 boxes.append(b[~cut] + np.array([x, y, x, y]))
                 scores.append(c[~cut])
-        return without_doubles(np.concatenate(boxes), np.concatenate(scores))
+        boxes, scores = np.concatenate(boxes), np.concatenate(scores)
+        if self.steady:  # someone close to the camera doesn't fit in a part: take the big ones from the whole picture
+            whole, sure = self._people(picture)
+            large = whole[:, 3] - whole[:, 1] > LARGE
+            whole, sure = whole[large], sure[large]
+            piece = np.array([part_of_someone(box, whole) for box in boxes], bool)
+            boxes, scores = np.concatenate([boxes[~piece], whole]), np.concatenate([scores[~piece], sure])
+        return without_doubles(boxes, scores)
 
     def camera(self, number, picture):
         start = time.perf_counter()
@@ -277,7 +319,7 @@ class Tagger:
             if not (area[int(foot_y) // 4, int(foot_x) // 4] if sure is None else sure):
                 continue  # in the stands or behind the field
             shirt = shirt_color(picture, box, field, sure is None)
-            if shirt is not None and SHORTEST < box[3] - box[1] < TALLEST:
+            if shirt is not None and SHORTEST < box[3] - box[1] < (900 if self.steady else TALLEST):
                 people.append(((box[0] + box[2]) / 2, box[3], box[3] - box[1], shirt))
         if self.shirts is None and len(people) >= 8:
             self.shirts = two_shirts([p[3][:3] for p in people])
@@ -301,8 +343,8 @@ class Tagger:
                 distance = np.linalg.norm(expected - (x, y)) / height
                 if distance < MAX_JUMP:
                     other_team = abs(path.vote) > 1 and (path.vote > 0) != (self._team(shirt) == 1)
-                    unlike = .3 * min(2, np.sqrt(np.mean(((shirt - path.usual) / SHIRT_SPREAD) ** 2))) if self.steady else 0
-                    pairs.append((distance + WRONG_TEAM * other_team + unlike, i, j))
+                    other_shirt = unlike(shirt, path.usual) if self.steady else 0
+                    pairs.append((distance + WRONG_TEAM * other_team + other_shirt, i, j))
         used_paths, used_people = set(), set()
         for _, i, j in sorted(pairs):  # closest first
             if i not in used_paths and j not in used_people:

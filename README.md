@@ -55,6 +55,7 @@ For recorded plays: rings that lie on the grass, an arrow for where each player 
 | `graphics.py` | Finds and follows the players, draws rings and trails, and saves the tracks for the other scripts |
 | `madden.py` | Freezes the play, draws each route, then plays it with arrows |
 | `firstdown.py` | Follows the field from a few marked points and paints the lines. The top of the file explains `play.json` |
+| `fieldlines.py` | Tries to find the field lines with nothing marked. Early draft, see below |
 | `fixup.py` | A page on your own PC to hide a referee, swap a team or add a missed player |
 | `full.py` | Everything in one video. `--effects` adds the score bar, spotlight and pass arc from a plan file, explained in `effects.py` |
 | `topdown.py` | A coach's board: the film beside the field seen from above. Early draft |
@@ -63,6 +64,8 @@ Good to know:
 
 - Plan on a GPU. `full.py` and `firstdown.py` use the first one unless you add `--device cpu`, which is slow.
 - With no hand fixes, on two college plays and five pictures each, a rough count by eye found rings on about 44 of 56 players in one and 52 of 105 in the other. Those plays were later used for tuning.
+- `--points auto` in `graphics.py` tries to find the field lines by itself. It worked on two wide shots that were also used to build it, within about 2 yards. On the four clips it had never seen, it found nothing. When it isn't sure it says so and goes by the grass instead. It doesn't know which yard line is which, so mark the points by hand for a first-down line.
+- Referees are left out when their stripes are easy to see. In bright sun or far away they can still get a ring.
 - The arrows are the real tracked paths, so they only work on a recorded play. The pass arc is worked out from the flight time, not measured.
 - If the teams come out mixed, try `--shirts color` in `graphics.py`. It helped on two plays and hurt on two.
 - `effects.py` uses a font that comes with Windows.

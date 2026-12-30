@@ -28,18 +28,26 @@ def split_teams(paths, by):
     """Each path's team per picture. By "light" uses the shirt color as seen; "color" is steadier with sun and shade."""
     every = np.array([c for p in paths for c in p.shirts.values()])
     if by == "color":
-        middle, spread = every[:, 3:].mean(0), every[:, 3:].std(0) + 1e-6
-        seen = np.float32((every[:, 3:] - middle) / spread)
+        middle, spread = every[:, 3:5].mean(0), every[:, 3:5].std(0) + 1e-6
+        seen = np.float32((every[:, 3:5] - middle) / spread)
         two = two_shirts(seen, tries=8)
         nearest = np.linalg.norm(seen[:, None] - two, axis=2).argmin(1)
         two = two[np.argsort([-np.median(every[nearest == i, 0]) for i in (0, 1)])]  # light shirts first
         for p in paths:
-            p.shirts = {k: (c[3:] - middle) / spread for k, c in p.shirts.items()}
+            p.shirts = {k: (c[3:5] - middle) / spread for k, c in p.shirts.items()}
     else:
         two = two_shirts(every[:, :3], tries=8)
         for p in paths:
             p.shirts = {k: c[:3] for k, c in p.shirts.items()}
     return {id(p): teams(p, two) for p in paths}
+
+
+def is_referee(path):
+    """Clear upright stripes most of the time. Blurred or sunlit referees are missed; players should never be taken for one."""
+    if len(path.shirts) < 10:
+        return False
+    pattern, changes = np.median([c[5:7] for c in path.shirts.values()], 0)
+    return pattern > .6 and changes > 3.5
 
 
 def join(players, fps, longest=.7, nearest=.8):
@@ -113,7 +121,16 @@ def track(video_path, small, points=None, by="light", detector=None):
     fps = video.get(cv2.CAP_PROP_FPS) or 30
     every = SMALL_EVERY if small else 1
     test = None
-    if points:
+    if points == "auto":
+        import fieldlines
+        found = fieldlines.find(video_path)
+        if found:
+            points, maps = found
+            test = inside(maps, [-1000, 1000])
+        else:
+            print("not sure where the field is: going by the grass instead")
+            points = None
+    elif points:
         import firstdown  # it uses this file too
         maps, _ = firstdown.follow(video_path, points)
         test = inside(maps, points.get("ends", [-1000, 1000]))
@@ -131,6 +148,10 @@ def track(video_path, small, points=None, by="light", detector=None):
     colors = [c for p in paths.values() for c in p.shirts.values()]
     if len(colors) < 2:
         raise SystemExit("No players found on a field")
+    referees = {i for i, p in paths.items() if is_referee(p)}
+    if referees:
+        print(f"left out {len(referees)} referees")
+        paths = {i: p for i, p in paths.items() if i not in referees}
     team = split_teams(list(paths.values()), by)
     players = [(team[id(p)], smooth(p.places)) for p in paths.values() if len(p.places) * every >= SHORTEST_PATH]
     if points:
@@ -265,7 +286,7 @@ def main():
     options.add_argument("--device", help="0 for the first GPU, or cpu; if left out, a GPU is used when there is one")
     options.add_argument("--shirts", choices=["light", "color"], default="light", help="how to tell the teams apart; color helps with sun and shade when one team has a strong color")
     options.add_argument("--small", action="store_true")
-    options.add_argument("--points", help="field points for firstdown.py: then the field map decides who is a player")
+    options.add_argument("--points", help="field points for firstdown.py, or auto to look for the field lines: then the field map decides who is a player")
     options.add_argument("--no-trails", action="store_true")
     options.add_argument("--tracks", help="keep the tracking in this file, to redraw without tracking again")
     options = options.parse_args()
@@ -274,7 +295,7 @@ def main():
     if kept and kept.exists():
         tracks = pickle.loads(kept.read_bytes())  # only ever our own file
     else:
-        tracks = track(options.video, options.small, json.loads(File(options.points).read_text()) if options.points else None, options.shirts,
+        tracks = track(options.video, options.small, options.points if options.points in (None, "auto") else json.loads(File(options.points).read_text()), options.shirts,
                        pick_detector(options.model, options.device))
         if kept:
             kept.write_bytes(pickle.dumps(tracks))
