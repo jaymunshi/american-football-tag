@@ -13,11 +13,12 @@ These are experiments, not finished products. This repo was called `american-foo
 | | What it does | Status |
 |---|---|---|
 | American football | Rings under the players, colored by team | **In this repo** |
+| Football graphics | Arrows, first-down line, score bar and more on a recorded play | **In this repo**, prototype, needs setup by hand |
 | Soccer | Follows the ball | Prototype, not in this repo yet |
 | Film | Names the characters, learned from captioned stills | Prototype, not in this repo yet |
 | Shop floor | Points staff to a hand movement worth checking | Research only: no better than chance on real thefts |
 
-Everything below is about the football tagger.
+Everything below is about football.
 
 ## Try the football tagger
 
@@ -34,11 +35,40 @@ With your own video:
     python live.py play.mp4
 
 - `record.py` saves a tagged video. Add `--small` when players are small in the picture, like in the sample. Leave it off for closer shots, where it finds fewer players.
+- With a GPU, `record.py` picks a bigger model (YOLO26x) that finds more far players. The scores below are for the small one. To get the small one on any PC, add `--model yolo26n-pose.pt --device cpu`.
 - `live.py` tags the play while it plays at full speed, shown 0.6 seconds late. It has no `--small`, so it needs a closer shot than the sample.
 
 Use one play at a time, with no cuts, and with one light and one dark team. Only use footage you have the rights to.
 
-## How well it works
+## Broadcast-style graphics (prototype)
+
+For recorded plays: rings that lie on the grass, an arrow for where each player runs next, scrimmage and first-down lines, a score bar, a spotlight on the receiver, and a pass arc. [Watch a finished play](https://langfin.ai/#videotagging).
+
+**It is not one click.** That play needed the field lines marked on one picture, the throw and catch typed in, and wrong rings removed by hand.
+
+    python graphics.py play.mp4 rings.mp4 --points play.json --tracks play.pkl
+    python fixup.py play.mp4 --tracks play.pkl
+    python full.py play.mp4 final.mp4 --points play.json --tracks play.pkl --fixes play_fixes.json --scrimmage 36 --first 46
+
+| File | What it does |
+|---|---|
+| `graphics.py` | Finds and follows the players, draws rings and trails, and saves the tracks for the other scripts |
+| `madden.py` | Freezes the play, draws each route, then plays it with arrows |
+| `firstdown.py` | Follows the field from a few marked points and paints the lines. The top of the file explains `play.json` |
+| `fixup.py` | A page on your own PC to hide a referee, swap a team or add a missed player |
+| `full.py` | Everything in one video. `--effects` adds the score bar, spotlight and pass arc from a plan file, explained in `effects.py` |
+| `topdown.py` | A coach's board: the film beside the field seen from above. Early draft |
+
+Good to know:
+
+- Plan on a GPU. `full.py` and `firstdown.py` use the first one unless you add `--device cpu`, which is slow.
+- With no hand fixes, on two college plays and five pictures each, a rough count by eye found rings on about 44 of 56 players in one and 52 of 105 in the other. Those plays were later used for tuning.
+- The arrows are the real tracked paths, so they only work on a recorded play. The pass arc is worked out from the flight time, not measured.
+- If the teams come out mixed, try `--shirts color` in `graphics.py`. It helped on two plays and hurt on two.
+- `effects.py` uses a font that comes with Windows.
+- Only open track files (`.pkl`) that you made yourself. Python can run code hidden in them.
+
+## How well the tagger works
 
 Scored against hand marks on **one** broadcast play: 275 player positions in 23 pictures. That play was also used while building it, so expect lower scores on other video.
 

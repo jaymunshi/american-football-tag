@@ -16,7 +16,8 @@ torch_utils.cpu_threads = lambda *args, **kwargs: 1
 torch.set_num_threads(1)
 cv2.setNumThreads(1)
 
-MODEL = "yolo26n-pose.pt"  # Ultralytics downloads it on first use
+MODEL = "yolo26n-pose.pt"  # fast enough for live use; Ultralytics downloads it on first use
+BIG_MODEL = "yolo26x.pt"   # finds more far players; for recorded plays, needs a GPU
 WIDTH, HEIGHT = 1920, 1080
 DETECT_SIZE = 1280         # smaller is faster but misses far players
 FORGET_AFTER = 14          # looks without a match before a path is dropped
@@ -70,17 +71,70 @@ def lab(pixels):
     return cv2.cvtColor(np.ascontiguousarray(pixels), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(float)
 
 
+MOST_GRASS_COLORS = 2  # in the sun and in the shade
+
+
+def biggest_piece(mask):
+    """The largest connected part, and its size."""
+    count, labels, sizes, _ = cv2.connectedComponentsWithStats(mask)
+    if count < 2:
+        return np.zeros_like(mask), 0
+    best = 1 + sizes[1:, cv2.CC_STAT_AREA].argmax()
+    return (labels == best).astype(np.uint8), sizes[best, cv2.CC_STAT_AREA]
+
+
+def find_field(picture):
+    """The grass colors, one row each, and the part of the picture (at quarter size) that is field.
+
+    In a low shot the middle of the picture is crowd, so look for the most common greenish color instead.
+    Grass in the sun and grass in the shade are two colors: a second one counts when it is large and touches the first."""
+    small = cv2.resize(picture, (WIDTH // 4, HEIGHT // 4), interpolation=cv2.INTER_AREA)
+    light, a, b = np.moveaxis(cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(int), 2, 0)
+    green = (a < 124) & (b > 126)
+    green[:HEIGHT // 16] = False
+    if green.mean() < .03:  # no green field: the usual color in the middle, anywhere
+        return np.median(lab(picture[250:950:10, 100:1820:10]), 0)[None], np.ones(light.shape, np.uint8)
+    colors, field = [], np.zeros(light.shape, np.uint8)
+    for _ in range(MOST_GRASS_COLORS):
+        counts, _, _ = np.histogram2d(a[green], b[green], bins=[np.arange(80, 130, 2), np.arange(120, 190, 2)])
+        i, j = np.unravel_index(cv2.GaussianBlur(counts, (3, 3), 0).argmax(), counts.shape)
+        away = np.hypot(a - 81 - 2 * i, b - 121 - 2 * j)
+        alike = green & (away < 6)
+        if not alike.any():
+            break
+        usual = np.median(light[alike])
+        grass = ((away < 12) & (abs(light - usual) < 60)).astype(np.uint8)
+        grass = cv2.morphologyEx(grass, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        grass = cv2.morphologyEx(grass, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        piece, size = biggest_piece(grass)
+        color = np.array([usual, 81. + 2 * i, 121. + 2 * j])
+        if colors:
+            other = np.hypot(*(color - colors[0])[1:]) > 11 or abs(color[0] - colors[0][0]) > 38
+            border = (cv2.dilate(piece, np.ones((9, 9), np.uint8)) & cv2.dilate(field, np.ones((9, 9), np.uint8))).sum()
+            if not other or color[1] > 118 or size < .02 * light.size or border < 2 * WIDTH // 4:
+                break
+        colors.append(color)
+        field |= piece
+        green &= (away >= 12) & (field == 0)
+        if green.mean() < .02:
+            break
+    area = np.zeros_like(field)
+    if field.any():
+        cv2.fillConvexPoly(area, cv2.convexHull(cv2.findNonZero(field)), 1)
+    return np.array(colors), area
+
+
 def field_color(picture):
-    """The usual color in the middle of the picture, so no fixed green is assumed."""
-    return np.median(lab(picture[250:950:10, 100:1820:10]), 0)
+    return find_field(picture)[0]
 
 
 def is_field(colors, field):
-    difference = colors - field
-    return (abs(difference[:, 0]) < 38) & (np.hypot(difference[:, 1], difference[:, 2]) < 11)
+    """True where a color is close to one of the grass colors."""
+    difference = colors[:, None] - np.atleast_2d(field)[None]
+    return ((abs(difference[..., 0]) < 38) & (np.hypot(difference[..., 1], difference[..., 2]) < 11)).any(1)
 
 
-def shirt_color(picture, box, field):
+def shirt_color(picture, box, field, check=True):
     """Shirt color without field pixels, or None when the person isn't standing on the field."""
     x0, y0, x1, y1 = box
     w, h = x1 - x0, y1 - y0
@@ -90,11 +144,18 @@ def shirt_color(picture, box, field):
     # A wide strip around the feet: a line or logo right under them is still the field.
     ground = picture[int(np.clip(y1 - .25 * h, 0, rows - 2)):int(np.clip(y1 + .25 * h, 1, rows)):3,
                      int(max(0, x0 - 4 * w)):int(min(columns, x1 + 4 * w)):3]
-    if shirt.size < 30 or ground.size < 30 or is_field(lab(ground), field).mean() < .2:
+    if shirt.size < 30:
+        return None
+    if check and (ground.size < 30 or is_field(lab(ground), field).mean() < .05):  # feet on a big logo still count
         return None
     colors = lab(shirt)
     player = ~is_field(colors, field)
-    return np.median(colors[player] if player.sum() > 20 else colors, 0)
+    if player.sum() <= 20:
+        player[:] = True
+    colors, pixels = colors[player], shirt.reshape(-1, 3)[player.ravel()]
+    light = np.log((np.median(pixels, 0) / 255) ** 2.2 + .003)
+    # First the shirt color; then two measures that change little between sun and shade: blue against red, and how blue.
+    return np.r_[np.median(colors, 0), light[0] - light[2], np.percentile(colors[:, 2], 35)]
 
 
 def without_doubles(boxes, scores):
@@ -124,10 +185,23 @@ def move(matrix, x, y):
     return (matrix @ [x, y, 1])[:2]
 
 
+def pick_detector(model=None, device=None):
+    """For recorded plays: the big model on a GPU, the small one without."""
+    device = device or ("0" if torch.cuda.is_available() else "cpu")
+    model = model or (MODEL if device == "cpu" else BIG_MODEL)
+    print(f"detector {model} on {'the processor' if device == 'cpu' else 'GPU ' + device}", flush=True)
+    return {"model": model, "device": device}
+
+
+SHIRT_SPREAD = np.array([44, 9, 13, .85, 13])  # usual spread of each shirt measure
+
+
 class Path:
     """One player over time. Places are in the first picture's coordinates, so the camera is taken out."""
 
-    def __init__(self, look):
+    def __init__(self, look, keep=.5):
+        self.keep = keep            # how much of the old speed stays at each look
+        self.usual = None           # shirt over time
         self.places = {}            # picture number -> x, y, height
         self.shirts = {}            # picture number -> shirt color
         self.speed = np.zeros(2)    # per picture
@@ -137,17 +211,20 @@ class Path:
     def add(self, number, place, shirt, look):
         if self.places:
             last = max(self.places)
-            self.speed = .5 * self.speed + .5 * (place[:2] - self.places[last][:2]) / (number - last)
+            self.speed = self.keep * self.speed + (1 - self.keep) * (place[:2] - self.places[last][:2]) / (number - last)
         self.places[number] = place
         self.shirts[number] = shirt
+        self.usual = shirt if self.usual is None else .85 * self.usual + .15 * shirt
         self.last_look = look
 
 
 class Tagger:
     """Call camera() on every picture, look() on as many as there is time for, and rings() to draw."""
 
-    def __init__(self, max_missed=3, small=False):
-        self.model = YOLO(MODEL)
+    def __init__(self, max_missed=3, small=False, on_field=None, model=MODEL, device="cpu", steady=False):
+        self.steady = steady          # for recorded plays: compare shirts too, and trust the movement longer
+        self.on_field = on_field      # (picture number, x, y, height) -> yes or no, from a field map; None goes by the grass
+        self.model, self.device = YOLO(model), device
         self.small = small            # look at the picture in 6 parts, for players far from the camera
         self.max_missed = max_missed  # looks a player may be hidden before a new path starts
         self.paths = []
@@ -159,8 +236,8 @@ class Tagger:
         self.lock = threading.Lock()
 
     def _people(self, picture):
-        found = self.model.predict(picture, imgsz=DETECT_SIZE, conf=.25, device="cpu", verbose=False)[0].boxes
-        return found.xyxy.numpy(), found.conf.numpy()
+        found = self.model.predict(picture, imgsz=DETECT_SIZE, conf=.25, classes=[0], device=self.device, verbose=False)[0].boxes  # 0 = person
+        return found.xyxy.cpu().numpy(), found.conf.cpu().numpy()
 
     def detect(self, picture):
         if not self.small:
@@ -192,20 +269,24 @@ class Tagger:
     def look(self, number, picture):
         """Find the players in this picture and add them to their paths."""
         start = time.perf_counter()
-        field = field_color(picture)
+        field, area = find_field(picture)
         people = []
         for box in self.detect(picture):
-            shirt = shirt_color(picture, box, field)
+            foot_x, foot_y = np.clip((box[0] + box[2]) / 2, 0, WIDTH - 1), np.clip(box[3], 0, HEIGHT - 1)
+            sure = self.on_field(number, foot_x, foot_y, box[3] - box[1]) if self.on_field else None  # None: no map for this picture
+            if not (area[int(foot_y) // 4, int(foot_x) // 4] if sure is None else sure):
+                continue  # in the stands or behind the field
+            shirt = shirt_color(picture, box, field, sure is None)
             if shirt is not None and SHORTEST < box[3] - box[1] < TALLEST:
                 people.append(((box[0] + box[2]) / 2, box[3], box[3] - box[1], shirt))
         if self.shirts is None and len(people) >= 8:
-            self.shirts = two_shirts([p[3] for p in people])
+            self.shirts = two_shirts([p[3][:3] for p in people])
         with self.lock:
             self._link(number, people)
         self.look_ms.append(1000 * (time.perf_counter() - start))
 
     def _team(self, shirt):
-        return None if self.shirts is None else int(np.argmin(np.linalg.norm(self.shirts - shirt, axis=1)))
+        return None if self.shirts is None else int(np.argmin(np.linalg.norm(self.shirts - shirt[:3], axis=1)))
 
     def _link(self, number, people):
         to_first = self.to_first[number]
@@ -220,7 +301,8 @@ class Tagger:
                 distance = np.linalg.norm(expected - (x, y)) / height
                 if distance < MAX_JUMP:
                     other_team = abs(path.vote) > 1 and (path.vote > 0) != (self._team(shirt) == 1)
-                    pairs.append((distance + WRONG_TEAM * other_team, i, j))
+                    unlike = .3 * min(2, np.sqrt(np.mean(((shirt - path.usual) / SHIRT_SPREAD) ** 2))) if self.steady else 0
+                    pairs.append((distance + WRONG_TEAM * other_team + unlike, i, j))
         used_paths, used_people = set(), set()
         for _, i, j in sorted(pairs):  # closest first
             if i not in used_paths and j not in used_people:
@@ -229,7 +311,7 @@ class Tagger:
                 self._add(active[i], number, people[j], to_first, look)
         for j, person in enumerate(people):
             if j not in used_people:
-                self.paths.append(Path(look))
+                self.paths.append(Path(look, .75 if self.steady else .5))
                 self._add(self.paths[-1], number, person, to_first, look)
         self.looked.append(number)
         self.paths = [p for p in self.paths if look - p.last_look <= FORGET_AFTER]
